@@ -7,14 +7,14 @@ function App() {
   const [players, setPlayers] = useState([])       
   const [isOnline, setIsOnline] = useState(false) 
   const [isWorldLoaded, setIsWorldLoaded] = useState(false)
-  const [chunkData, setChunkData] = useState(null)
+  const [activeChunks, setActiveChunks] = useState({})
   const [dictionary, setDictionary] = useState([])
   const [viewMode, setViewMode] = useState("2d")  
   const [minY, setMinY] = useState(parseInt(localStorage.getItem('rtm_min_y')) || -64)
   const [maxY, setMaxHeight] = useState(parseInt(localStorage.getItem('rtm_max_y')) || 320)
   const [apiKey, setApiKey] = useState(localStorage.getItem('rtm_api_key') || '')
   
-  const [panels, setPanels] = useState({ settings: true, inspector: false })
+  const [panels, setPanels] = useState({ settings: true, inspector: false, players: true })
   const [inspectPos, setInspectPos] = useState({ x: 0, y: 64, z: 0 })
   const [inspectedBlock, setInspectedBlock] = useState(null)
   const [loading, setLoading] = useState(false)
@@ -80,17 +80,27 @@ function App() {
         const now = Date.now();
         if (now - lastUpdate.current > 3000) {
             lastUpdate.current = now;
-            const dim = pData.length > 0 ? pData[0].dimension : "minecraft:overworld";
-            const cx = 0;
-            const cz = 0;
             
-            const cacheKey = `${dim}_${cx}_${cz}_${viewMode}`;
-            if (!chunkCache.current.has(cacheKey)) {
-              console.log("[RTM] Requesting chunk:", cx, cz);
-              loadChunk(dim, cx, cz);
-            } else {
-              setChunkData(chunkCache.current.get(cacheKey));
-            }
+            // Calculate required chunks around players (radius 1 = 3x3 area)
+            const required = [];
+            pData.forEach(p => {
+              const cx = Math.floor(p.x / 16);
+              const cz = Math.floor(p.z / 16);
+              for(let dx = -1; dx <= 1; dx++) {
+                for(let dz = -1; dz <= 1; dz++) {
+                  required.push({ x: cx + dx, z: cz + dz, dim: p.dimension });
+                }
+              }
+            });
+
+            required.forEach(req => {
+              const cacheKey = `${req.dim}_${req.x}_${req.z}_${viewMode}`;
+              if (!chunkCache.current.has(cacheKey)) {
+                loadChunk(req.dim, req.x, req.z);
+              } else if (!activeChunks[cacheKey]) {
+                setActiveChunks(prev => ({ ...prev, [cacheKey]: chunkCache.current.get(cacheKey) }));
+              }
+            });
         }
       }
     } catch (e) {
@@ -102,14 +112,14 @@ function App() {
 
   const loadChunk = async (dim, x, z) => {
     setLoading(true)
+    const cacheKey = `${dim}_${x}_${z}_${viewMode}`;
     try {
       const url = `/api/map/chunk?dim=${encodeURIComponent(dim)}&x=${x}&z=${z}&mode=${viewMode}`;
       const data = await fetchAPI(url, 15000);
-      const cacheKey = `${dim}_${x}_${z}_${viewMode}`;
       chunkCache.current.set(cacheKey, data);
-      setChunkData(data);
+      setActiveChunks(prev => ({ ...prev, [cacheKey]: data }));
     } catch (e) {
-      console.error("Chunk error:", e);
+      console.error("Chunk error:", x, z, e);
     } finally {
       setLoading(false);
     }
@@ -162,8 +172,16 @@ function App() {
                 <div className="menu-section">
                   <label style={{ fontWeight: "normal" }}>Mode</label>
                   <div className="nav-list">
-                    <button onClick={() => { chunkCache.current.clear(); setViewMode("2d"); }} className={viewMode === "2d" ? "nav-btn active" : "nav-btn"}>2D Flat</button>
-                    <button onClick={() => { chunkCache.current.clear(); setViewMode("3d"); }} className={viewMode === "3d" ? "nav-btn active" : "nav-btn"}>3D Isometric</button>
+                    <button onClick={() => { 
+                      chunkCache.current.clear(); 
+                      setActiveChunks({});
+                      setViewMode("2d"); 
+                    }} className={viewMode === "2d" ? "nav-btn active" : "nav-btn"}>2D Flat</button>
+                    <button onClick={() => { 
+                      chunkCache.current.clear(); 
+                      setActiveChunks({});
+                      setViewMode("3d"); 
+                    }} className={viewMode === "3d" ? "nav-btn active" : "nav-btn"}>3D Isometric</button>
                   </div>
                 </div>
                 <div className="menu-section">
@@ -181,7 +199,8 @@ function App() {
                 </div>
                 <button className="nav-btn" style={{textAlign: "center", background: "#222"}} onClick={() => {
                    chunkCache.current.clear();
-                   if (players.length > 0) loadChunk(players[0].dimension, 0, 0);
+                   setActiveChunks({});
+                   updateData();
                 }}>🔄 Force Reload</button>
               </div>
             )}
@@ -213,22 +232,30 @@ function App() {
             )}
           </div>
 
-          <div className="menu-section" style={{marginTop: "10px"}}>
-            <label style={{ fontWeight: "normal" }}>Players ({players.length})</label>
-            <div className="player-list">
-              {players.map(p => (
-                <div key={p.uuid} className="player-card">
-                   <div className="p-name">{p.name}</div>
-                   <div className="p-coord">{Math.round(p.x)} {Math.round(p.y)} {Math.round(p.z)}</div>
-                </div>
-              ))}
+          <div className="panel" style={{marginTop: "10px"}}>
+            <div className="panel-header" onClick={() => togglePanel('players')} style={{ fontWeight: "normal" }}>
+              <span>👥 Players ({players.length})</span>
+              <span>{panels.players ? '▼' : '▶'}</span>
             </div>
+            {panels.players && (
+              <div className="panel-content">
+                <div className="player-list">
+                  {players.map(p => (
+                    <div key={p.uuid} className="player-card">
+                       <div className="p-name">{p.name}</div>
+                       <div className="p-coord">{Math.round(p.x)} {Math.round(p.y)} {Math.round(p.z)}</div>
+                    </div>
+                  ))}
+                  {players.length === 0 && <div style={{fontSize: "0.7rem", color: "#555", textAlign: "center"}}>No players online</div>}
+                </div>
+              </div>
+            )}
           </div>
         </aside>
       </div>
 
       <div className="map-viewport">
-        <MapView chunkData={chunkData} dictionary={dictionary} inspectedBlock={inspectedBlock} mode={viewMode} minY={minY} maxY={maxY} />
+        <MapView chunks={activeChunks} dictionary={dictionary} inspectedBlock={inspectedBlock} mode={viewMode} minY={minY} maxY={maxY} />
       </div>
     </>
   )

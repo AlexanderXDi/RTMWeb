@@ -22,27 +22,50 @@
   height: 100vh;
   display: flex;
   justify-content: center;
-  align-items: center;
+  align-items: flex-start; /* Aligned to top for scrolling */
+  padding-top: 20px;
   z-index: 100;
+  pointer-events: none; /* Allow clicking map behind area if sidebar is narrow */
 }
 
 .sidebar {
   width: 270px;
-  height: 90vh;
-  background: #111;
-  border: 1px solid #333;
+  max-height: calc(100vh - 40px);
+  background: rgba(17, 17, 17, 0.9);
+  backdrop-filter: blur(12px);
+  border: 1px solid rgba(255, 255, 255, 0.1);
   border-radius: 16px;
   padding: 20px;
   display: flex;
   flex-direction: column;
   gap: 15px;
-  box-shadow: 0 10px 30px rgba(0,0,0,0.8);
+  box-shadow: 0 10px 40px rgba(0,0,0,0.6);
   overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: #4caf50 rgba(0,0,0,0.2);
+  pointer-events: auto;
 }
 
-.brand h1 { font-size: 1.2rem; margin: 0; color: #4caf50; text-align: center; }
+/* Custom Scrollbar */
+.sidebar::-webkit-scrollbar {
+  width: 6px;
+  display: block;
+}
+.sidebar::-webkit-scrollbar-track {
+  background: rgba(0, 0, 0, 0.2);
+  border-radius: 10px;
+}
+.sidebar::-webkit-scrollbar-thumb {
+  background: #4caf50;
+  border-radius: 10px;
+}
+.sidebar::-webkit-scrollbar-thumb:hover {
+  background: #66bb6a;
+}
 
-.menu-section { display: flex; flex-direction: column; gap: 10px; }
+.brand h1 { font-size: 1.2rem; margin: 0; color: #4caf50; text-align: center; flex-shrink: 0; }
+
+.menu-section { display: flex; flex-direction: column; gap: 10px; flex-shrink: 0; }
 .menu-section label { font-size: 0.7rem; color: #444; font-weight: 800; text-transform: uppercase; }
 
 /* Collapsible Panel */
@@ -51,6 +74,8 @@
   border-radius: 10px;
   background: #161616;
   overflow: hidden;
+  flex-shrink: 0;
+  min-height: min-content;
 }
 .panel-header {
   padding: 10px 15px;

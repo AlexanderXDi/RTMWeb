@@ -1,4 +1,4 @@
-import { useRef, useMemo } from "react"
+import { useRef, useMemo, useEffect } from "react"
 import { Canvas } from "@react-three/fiber"
 import { OrbitControls, Stars, PerspectiveCamera, OrthographicCamera } from "@react-three/drei"
 
@@ -60,9 +60,17 @@ const BLOCK_COLORS = {
 
 function Chunk({ data, dictionary, mode, minY, maxY, avgY }) {
   if (!data || !data.columns || dictionary.length === 0) {
-    console.log("[MapView] Chunk data or dictionary missing", { hasData: !!data, dictSize: dictionary.length });
     return null;
   }
+
+  const chunkX = data.x;
+  const chunkZ = data.z;
+
+  const isTransparent = (blockIdInt) => {
+    const id = dictionary[blockIdInt];
+    if (!id || id === "air" || id === "minecraft:air" || id === "minecraft:water") return true;
+    return false;
+  };
 
   const cubes = []
   data.columns.forEach((column, i) => {
@@ -77,30 +85,62 @@ function Chunk({ data, dictionary, mode, minY, maxY, avgY }) {
       if (blockId === "air" || blockId === "minecraft:air") return
       if (y < minY || y > maxY) return
 
+      // Simplified Culling for debugging: Only vertical for now
+      if (mode === "3d") {
+        const isHidden = 
+          depth > 0 && depth < column.length - 1 && 
+          !isTransparent(column[depth - 1]) && 
+          !isTransparent(column[depth + 1]);
+
+        if (isHidden) {
+          // Check horizontal only if vertical says it's hidden
+          const xEdge = x === 0 || x === 15;
+          const zEdge = z === 0 || z === 15;
+          if (!xEdge && !zEdge) {
+             const hHidden = 
+               !isTransparent(data.columns[i + 1]?.[depth]) && 
+               !isTransparent(data.columns[i - 1]?.[depth]) && 
+               !isTransparent(data.columns[i + 16]?.[depth]) && 
+               !isTransparent(data.columns[i - 16]?.[depth]);
+             if (hHidden) return;
+          }
+        }
+      }
+
       const cleanId = blockId.includes(':') ? blockId : 'minecraft:' + blockId;
       const color = BLOCK_COLORS[blockId] || BLOCK_COLORS[cleanId] || "#777";
       
       if (mode === "2d" && depth > 0) return
 
       cubes.push(
-        <mesh key={i + "-" + depth} position={[x - 8, y - avgY, z - 8]}>
-          <boxGeometry args={[0.95, mode === "2d" ? 0.05 : 1, 0.95]} />
+        <mesh key={i + "-" + depth} position={[(chunkX * 16) + x, y - avgY, (chunkZ * 16) + z]}>
+          <boxGeometry args={[1, mode === "2d" ? 0.05 : 1, 1]} />
           <meshStandardMaterial color={color} />
         </mesh>
       )
     })
   })
 
-  console.log("[MapView] Rendered cubes:", cubes.length);
   return <group>{cubes}</group>
 }
 
-export default function MapView({ chunkData, dictionary, inspectedBlock, mode, minY, maxY }) {
+export default function MapView({ chunks, dictionary, inspectedBlock, mode, minY, maxY }) {
+  const controlsRef = useRef();
   const avgY = useMemo(() => {
     if (inspectedBlock) return inspectedBlock.y;
-    if (!chunkData || !chunkData.topY || chunkData.topY.length === 0) return 64;
-    return chunkData.topY.reduce((a, b) => a + b, 0) / chunkData.topY.length;
-  }, [chunkData, inspectedBlock]);
+    const chunkList = Object.values(chunks);
+    if (chunkList.length === 0) return 64;
+    const firstChunk = chunkList[0];
+    if (!firstChunk.topY || firstChunk.topY.length === 0) return 64;
+    return firstChunk.topY.reduce((a, b) => a + b, 0) / firstChunk.topY.length;
+  }, [chunks, inspectedBlock]);
+
+  useEffect(() => {
+    if (inspectedBlock && controlsRef.current) {
+        controlsRef.current.target.set(inspectedBlock.x, 0, inspectedBlock.z);
+        controlsRef.current.update();
+    }
+  }, [inspectedBlock]);
 
   return (
     <div className="map-canvas-container" style={{ width: "100%", height: "100%", background: "#0a0a0a", position: "relative" }}>
@@ -118,16 +158,40 @@ export default function MapView({ chunkData, dictionary, inspectedBlock, mode, m
 
         {mode !== "2d" && <Stars radius={100} depth={50} count={5000} factor={4} saturation={0} fade speed={1} />}
 
-        <Chunk data={chunkData} dictionary={dictionary} mode={mode} minY={minY} maxY={maxY} avgY={avgY} />
+        {Object.values(chunks).map(chunk => (
+          <Chunk 
+            key={`${chunk.x}_${chunk.z}_${mode}`} 
+            data={chunk} 
+            dictionary={dictionary} 
+            mode={mode} 
+            minY={minY} 
+            maxY={maxY} 
+            avgY={avgY} 
+          />
+        ))}
         
         {inspectedBlock && (
-          <mesh position={[0, 0, 0]}>
-            <boxGeometry args={[1.1, 1.1, 1.1]} />
-            <meshStandardMaterial color={BLOCK_COLORS[inspectedBlock.id] || (inspectedBlock.id.includes(':') ? BLOCK_COLORS[inspectedBlock.id] : BLOCK_COLORS['minecraft:'+inspectedBlock.id]) || "#2196f3"} />
-          </mesh>
+          <group position={[inspectedBlock.x, 0, inspectedBlock.z]}>
+            {/* Основной блок */}
+            <mesh>
+              <boxGeometry args={[1.02, 1.02, 1.02]} />
+              <meshStandardMaterial color={BLOCK_COLORS[inspectedBlock.id] || (inspectedBlock.id.includes(':') ? BLOCK_COLORS[inspectedBlock.id] : BLOCK_COLORS['minecraft:'+inspectedBlock.id]) || "#2196f3"} emissive={"#2196f3"} emissiveIntensity={0.3} />
+            </mesh>
+            {/* Обводка, видимая сквозь стены (X-Ray) */}
+            <mesh>
+              <boxGeometry args={[1.05, 1.05, 1.05]} />
+              <meshBasicMaterial color="#ffffff" wireframe={true} transparent={true} opacity={0.8} depthTest={false} />
+            </mesh>
+            {/* Дополнительный слой для "яркости" обводки */}
+            <mesh>
+              <boxGeometry args={[1.06, 1.06, 1.06]} />
+              <meshBasicMaterial color="#2196f3" wireframe={true} transparent={true} opacity={0.4} depthTest={false} />
+            </mesh>
+          </group>
         )}
 
         <OrbitControls
+          ref={controlsRef}
           makeDefault
           enableRotate={mode !== "2d"}
           screenSpacePanning={true}
@@ -139,7 +203,7 @@ export default function MapView({ chunkData, dictionary, inspectedBlock, mode, m
       <div style={{ position: "absolute", bottom: "20px", left: "20px", color: "#666", fontSize: "0.8rem", pointerEvents: "none", background: "rgba(0,0,0,0.5)", padding: "5px", borderRadius: "5px" }}>
         {mode.toUpperCase()} VIEW | Y: {minY} to {maxY} 
         {inspectedBlock && ` | Inspecting: ${inspectedBlock.id}`}
-        {chunkData && ` | Chunk: ${chunkData.x}, ${chunkData.z}`}
+        {Object.keys(chunks).length > 0 && ` | Chunks loaded: ${Object.keys(chunks).length}`}
       </div>
     </div>
   )
