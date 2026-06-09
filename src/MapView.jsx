@@ -85,9 +85,13 @@ const Chunk = React.memo(({ data, dictionary, mode, minY, maxY, avgY, atlas }) =
 
   // Manage materials with cleanup
   useEffect(() => {
-    if (!atlas) return;
-    const opM = createAtlasMaterial(atlas, atlasSize, false);
-    const trM = createAtlasMaterial(atlas, atlasSize, true);
+    const opM = atlas 
+      ? createAtlasMaterial(atlas, atlasSize, false) 
+      : new THREE.MeshStandardMaterial({ color: 0x888888, side: THREE.DoubleSide, roughness: 1.0 });
+    const trM = atlas 
+      ? createAtlasMaterial(atlas, atlasSize, true) 
+      : new THREE.MeshStandardMaterial({ color: 0x336699, transparent: true, opacity: 0.6, side: THREE.DoubleSide });
+      
     setMaterials({ opaque: opM, trans: trM });
 
     return () => {
@@ -233,7 +237,7 @@ export default function MapView({ chunks, dictionary, inspectedBlock, mode, minY
         <CameraController players={players} inspectedBlock={inspectedBlock} mode={mode} />
 
         <group>
-          {atlas && Object.entries(chunks).map(([key, chunk]) => (
+          {Object.entries(chunks).map(([key, chunk]) => (
             <Chunk key={key} data={chunk} dictionary={dictionary} mode={mode} minY={minY} maxY={maxY} avgY={avgY} atlas={atlas} />
           ))}
         </group>
