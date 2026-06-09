@@ -6,6 +6,15 @@ import * as THREE from "three"
 const tempObject = new THREE.Object3D();
 const sharedWorker = new Worker(new URL('./chunkWorker.js', import.meta.url));
 
+sharedWorker.addEventListener('message', (e) => {
+  if (e.data && e.data.type === 'log') {
+    const { level, message } = e.data;
+    if (level === 'error') console.error(message);
+    else if (level === 'warn') console.warn(message);
+    else console.log(message);
+  }
+});
+
 const createAtlasMaterial = (atlas, atlasSize, isTransparent) => {
   const mat = new THREE.MeshStandardMaterial({
     map: atlas,
@@ -53,6 +62,8 @@ const Chunk = React.memo(({ data, dictionary, mode, minY, maxY, avgY, atlas }) =
   const meshRef = useRef();
   const transMeshRef = useRef();
   const [processedData, setProcessedData] = useState(null);
+  const [geometries, setGeometries] = useState({ opaque: null, trans: null });
+  const [materials, setMaterials] = useState(null);
   const chunkId = `${data.x}_${data.z}_${mode}`;
 
   useEffect(() => {
@@ -71,28 +82,45 @@ const Chunk = React.memo(({ data, dictionary, mode, minY, maxY, avgY, atlas }) =
   }, [data.blocks, minY, maxY, mode, chunkId, dictionary]);
 
   const atlasSize = dictionary?.atlasSize || 32;
-  const materials = useMemo(() => {
-    if (!atlas) return null;
-    return {
-      opaque: createAtlasMaterial(atlas, atlasSize, false),
-      trans: createAtlasMaterial(atlas, atlasSize, true)
+
+  // Manage materials with cleanup
+  useEffect(() => {
+    if (!atlas) return;
+    const opM = createAtlasMaterial(atlas, atlasSize, false);
+    const trM = createAtlasMaterial(atlas, atlasSize, true);
+    setMaterials({ opaque: opM, trans: trM });
+
+    return () => {
+      opM.dispose();
+      trM.dispose();
     };
   }, [atlas, atlasSize]);
 
-  const opaqueGeom = useMemo(() => {
-    if (!processedData || !processedData.opaqueData.count) return null;
-    const g = new THREE.PlaneGeometry(1, 1);
-    const attr = new THREE.InstancedBufferAttribute(processedData.opaqueData.texIndices, 1);
-    g.setAttribute('aTexIdx', attr);
-    return g;
-  }, [processedData]);
+  // Manage geometries with cleanup
+  useEffect(() => {
+    if (!processedData) return;
+    
+    let opG = null;
+    let trG = null;
 
-  const transGeom = useMemo(() => {
-    if (!processedData || !processedData.transData.count) return null;
-    const g = new THREE.PlaneGeometry(1, 1);
-    const attr = new THREE.InstancedBufferAttribute(processedData.transData.texIndices, 1);
-    g.setAttribute('aTexIdx', attr);
-    return g;
+    if (processedData.opaqueData.count > 0) {
+      opG = new THREE.PlaneGeometry(1, 1);
+      const attr = new THREE.InstancedBufferAttribute(processedData.opaqueData.texIndices, 1);
+      opG.setAttribute('aTexIdx', attr);
+    }
+
+    if (processedData.transData.count > 0) {
+      trG = new THREE.PlaneGeometry(1, 1);
+      const attr = new THREE.InstancedBufferAttribute(processedData.transData.texIndices, 1);
+      trG.setAttribute('aTexIdx', attr);
+    }
+
+    setGeometries({ opaque: opG, trans: trG });
+
+    return () => {
+      if (opG) opG.dispose();
+      if (trG) trG.dispose();
+    };
   }, [processedData]);
 
   useEffect(() => {
@@ -117,11 +145,11 @@ const Chunk = React.memo(({ data, dictionary, mode, minY, maxY, avgY, atlas }) =
 
   return (
     <group position={[data.x * 16, 0, data.z * 16]}>
-      {opaqueGeom && (
-        <instancedMesh key={"op_" + processedData.opaqueData.count} ref={meshRef} args={[opaqueGeom, materials.opaque, processedData.opaqueData.count]} frustumCulled={false} />
+      {geometries.opaque && (
+        <instancedMesh key={"op_" + processedData.opaqueData.count} ref={meshRef} args={[geometries.opaque, materials.opaque, processedData.opaqueData.count]} frustumCulled={false} />
       )}
-      {transGeom && (
-        <instancedMesh key={"tr_" + processedData.transData.count} ref={transMeshRef} args={[transGeom, materials.trans, processedData.transData.count]} frustumCulled={false} />
+      {geometries.trans && (
+        <instancedMesh key={"tr_" + processedData.transData.count} ref={transMeshRef} args={[geometries.trans, materials.trans, processedData.transData.count]} frustumCulled={false} />
       )}
     </group>
   );
