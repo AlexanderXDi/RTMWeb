@@ -1,209 +1,233 @@
-import { useRef, useMemo, useEffect } from "react"
-import { Canvas } from "@react-three/fiber"
+import React, { useRef, useMemo, useEffect, useState } from "react"
+import { Canvas, useThree } from "@react-three/fiber"
 import { OrbitControls, Stars, PerspectiveCamera, OrthographicCamera } from "@react-three/drei"
+import * as THREE from "three"
 
-const BLOCK_COLORS = {
-  // Природные поверхности
-  "minecraft:grass_block": "#5d9948",
-  "minecraft:dirt": "#866043",
-  "minecraft:sand": "#d7cc8d",
-  "minecraft:gravel": "#737373",
-  "minecraft:snow": "#ffffff",
-  "minecraft:ice": "#a5d1ff",
-  "minecraft:clay": "#a1a7b1",
-  
-  // Жидкости
-  "minecraft:water": "#1a4dc0",
-  "minecraft:lava": "#d35c05",
+const tempObject = new THREE.Object3D();
+const sharedWorker = new Worker(new URL('./chunkWorker.js', import.meta.url));
 
-  // Камни и породы
-  "minecraft:stone": "#7d7d7d",
-  "minecraft:cobblestone": "#666666",
-  "minecraft:deepslate": "#515151",
-  "minecraft:andesite": "#838383",
-  "minecraft:diorite": "#bfbfbf",
-  "minecraft:granite": "#9b6b60",
-  "minecraft:tuff": "#6b6c65",
-  "minecraft:bedrock": "#333333",
-  "minecraft:obsidian": "#14101c",
-  
-  // Дерево (стволы и листва)
-  "minecraft:oak_log": "#6a513b",
-  "minecraft:oak_leaves": "#345e1a",
-  "minecraft:spruce_log": "#3d2b1f",
-  "minecraft:spruce_leaves": "#2d3e1d",
-  "minecraft:birch_log": "#d6d6d6",
-  "minecraft:birch_leaves": "#517431",
-  "minecraft:jungle_log": "#56441b",
-  "minecraft:jungle_leaves": "#438b13",
-  "minecraft:acacia_log": "#635e5a",
-  "minecraft:acacia_leaves": "#537b09",
-  "minecraft:dark_oak_log": "#321f0e",
-  "minecraft:dark_oak_leaves": "#254109",
-  
-  // Руды
-  "minecraft:iron_ore": "#a1938b",
-  "minecraft:deepslate_iron_ore": "#746962",
-  "minecraft:coal_ore": "#2f2f2f",
-  "minecraft:deepslate_coal_ore": "#1d1d1d",
-  "minecraft:gold_ore": "#fcee4b",
-  "minecraft:deepslate_gold_ore": "#8d812e",
-  "minecraft:diamond_ore": "#5decf5",
-  "minecraft:deepslate_diamond_ore": "#338e94",
-  "minecraft:redstone_ore": "#941010",
-  "minecraft:deepslate_redstone_ore": "#601212",
-  "minecraft:emerald_ore": "#17dd62",
-  "minecraft:deepslate_emerald_ore": "#137443",
-  "minecraft:copper_ore": "#d06a4c",
-  "minecraft:deepslate_copper_ore": "#774a3f",
-}
+const createAtlasMaterial = (atlas, atlasSize, isTransparent) => {
+  const mat = new THREE.MeshStandardMaterial({
+    map: atlas,
+    transparent: isTransparent,
+    side: THREE.DoubleSide,
+    alphaTest: isTransparent ? 0.05 : 0.5,
+    metalness: 0,
+    roughness: 1
+  });
 
-function Chunk({ data, dictionary, mode, minY, maxY, avgY }) {
-  if (!data || !data.columns || dictionary.length === 0) {
-    return null;
-  }
+  mat.onBeforeCompile = (shader) => {
+    shader.uniforms.uAtlasSize = { value: atlasSize };
+    shader.vertexShader = `
+      attribute float aTexIdx;
+      varying float vTexIdx;
+      ${shader.vertexShader}
+    `.replace(
+      `#include <uv_vertex>`,
+      `#include <uv_vertex>\nvTexIdx = aTexIdx;`
+    );
 
-  const chunkX = data.x;
-  const chunkZ = data.z;
-
-  const isTransparent = (blockIdInt) => {
-    const id = dictionary[blockIdInt];
-    if (!id || id === "air" || id === "minecraft:air" || id === "minecraft:water") return true;
-    return false;
+    shader.fragmentShader = `
+      varying float vTexIdx;
+      uniform float uAtlasSize;
+      ${shader.fragmentShader}
+    `.replace(
+      `#include <map_fragment>`,
+      `
+      #ifdef USE_MAP
+        float size = uAtlasSize;
+        float u = mod(vTexIdx, size) / size;
+        float v = 1.0 - (floor(vTexIdx / size) + 1.0) / size;
+        vec2 customUv = vec2(u, v) + vMapUv / size;
+        vec4 sampledColor = texture2D( map, customUv );
+        diffuseColor *= sampledColor;
+        if (diffuseColor.a < 0.1) discard;
+      #endif
+      `
+    );
   };
+  return mat;
+};
 
-  const cubes = []
-  data.columns.forEach((column, i) => {
-    const x = i % 16
-    const z = Math.floor(i / 16)
-    const topY = data.topY[i]
-
-    column.forEach((blockIdInt, depth) => {
-      const y = topY - depth
-      const blockId = dictionary[blockIdInt] || "air";
-      
-      if (blockId === "air" || blockId === "minecraft:air") return
-      if (y < minY || y > maxY) return
-
-      // Simplified Culling for debugging: Only vertical for now
-      if (mode === "3d") {
-        const isHidden = 
-          depth > 0 && depth < column.length - 1 && 
-          !isTransparent(column[depth - 1]) && 
-          !isTransparent(column[depth + 1]);
-
-        if (isHidden) {
-          // Check horizontal only if vertical says it's hidden
-          const xEdge = x === 0 || x === 15;
-          const zEdge = z === 0 || z === 15;
-          if (!xEdge && !zEdge) {
-             const hHidden = 
-               !isTransparent(data.columns[i + 1]?.[depth]) && 
-               !isTransparent(data.columns[i - 1]?.[depth]) && 
-               !isTransparent(data.columns[i + 16]?.[depth]) && 
-               !isTransparent(data.columns[i - 16]?.[depth]);
-             if (hHidden) return;
-          }
-        }
-      }
-
-      const cleanId = blockId.includes(':') ? blockId : 'minecraft:' + blockId;
-      const color = BLOCK_COLORS[blockId] || BLOCK_COLORS[cleanId] || "#777";
-      
-      if (mode === "2d" && depth > 0) return
-
-      cubes.push(
-        <mesh key={i + "-" + depth} position={[(chunkX * 16) + x, y - avgY, (chunkZ * 16) + z]}>
-          <boxGeometry args={[1, mode === "2d" ? 0.05 : 1, 1]} />
-          <meshStandardMaterial color={color} />
-        </mesh>
-      )
-    })
-  })
-
-  return <group>{cubes}</group>
-}
-
-export default function MapView({ chunks, dictionary, inspectedBlock, mode, minY, maxY }) {
-  const controlsRef = useRef();
-  const avgY = useMemo(() => {
-    if (inspectedBlock) return inspectedBlock.y;
-    const chunkList = Object.values(chunks);
-    if (chunkList.length === 0) return 64;
-    const firstChunk = chunkList[0];
-    if (!firstChunk.topY || firstChunk.topY.length === 0) return 64;
-    return firstChunk.topY.reduce((a, b) => a + b, 0) / firstChunk.topY.length;
-  }, [chunks, inspectedBlock]);
+const Chunk = React.memo(({ data, dictionary, mode, minY, maxY, avgY, atlas }) => {
+  const meshRef = useRef();
+  const transMeshRef = useRef();
+  const [processedData, setProcessedData] = useState(null);
+  const chunkId = `${data.x}_${data.z}_${mode}`;
 
   useEffect(() => {
-    if (inspectedBlock && controlsRef.current) {
-        controlsRef.current.target.set(inspectedBlock.x, 0, inspectedBlock.z);
-        controlsRef.current.update();
+    const handleMessage = (e) => {
+      if (e.data.type === 'result' && e.data.chunkId === chunkId) {
+        console.log(`[MapView] Chunk ${chunkId} processed. Opaque count: ${e.data.opaqueData.count}, Trans count: ${e.data.transData.count}`);
+        setProcessedData(e.data);
+      }
+    };
+    sharedWorker.addEventListener('message', handleMessage);
+    sharedWorker.postMessage({
+      type: 'process',
+      data: { blocks: data.blocks, minY, maxY, mode, chunkId, dictionary }
+    });
+    return () => sharedWorker.removeEventListener('message', handleMessage);
+  }, [data.blocks, minY, maxY, mode, chunkId, dictionary]);
+
+  const atlasSize = dictionary?.atlasSize || 32;
+  const materials = useMemo(() => {
+    if (!atlas) return null;
+    return {
+      opaque: createAtlasMaterial(atlas, atlasSize, false),
+      trans: createAtlasMaterial(atlas, atlasSize, true)
+    };
+  }, [atlas, atlasSize]);
+
+  const opaqueGeom = useMemo(() => {
+    if (!processedData || !processedData.opaqueData.count) return null;
+    const g = new THREE.PlaneGeometry(1, 1);
+    const attr = new THREE.InstancedBufferAttribute(processedData.opaqueData.texIndices, 1);
+    g.setAttribute('aTexIdx', attr);
+    return g;
+  }, [processedData]);
+
+  const transGeom = useMemo(() => {
+    if (!processedData || !processedData.transData.count) return null;
+    const g = new THREE.PlaneGeometry(1, 1);
+    const attr = new THREE.InstancedBufferAttribute(processedData.transData.texIndices, 1);
+    g.setAttribute('aTexIdx', attr);
+    return g;
+  }, [processedData]);
+
+  useEffect(() => {
+    if (!processedData || !materials) return;
+    const { opaqueData, transData } = processedData;
+
+    [ {ref: meshRef, d: opaqueData}, {ref: transMeshRef, d: transData} ].forEach(({ref, d}) => {
+      if (!ref.current || d.count === 0) return;
+      for (let i = 0; i < d.count; i++) {
+        const p = i * 6;
+        tempObject.position.set(d.positions[p], d.positions[p+1] - avgY, d.positions[p+2]);
+        tempObject.rotation.set(d.positions[p+3], d.positions[p+4], d.positions[p+5]);
+        tempObject.updateMatrix();
+        ref.current.setMatrixAt(i, tempObject.matrix);
+      }
+      ref.current.instanceMatrix.needsUpdate = true;
+      ref.current.count = d.count;
+    });
+  }, [processedData, materials, avgY]);
+
+  if (!processedData || !materials) return null;
+
+  return (
+    <group position={[data.x * 16, 0, data.z * 16]}>
+      {opaqueGeom && (
+        <instancedMesh key={"op_" + processedData.opaqueData.count} ref={meshRef} args={[opaqueGeom, materials.opaque, processedData.opaqueData.count]} frustumCulled={false} />
+      )}
+      {transGeom && (
+        <instancedMesh key={"tr_" + processedData.transData.count} ref={transMeshRef} args={[transGeom, materials.trans, processedData.transData.count]} frustumCulled={false} />
+      )}
+    </group>
+  );
+});
+
+const CameraController = ({ players, inspectedBlock, mode }) => {
+  const { camera, controls } = useThree();
+  const hasFocusedRef = useRef(false);
+
+  useEffect(() => {
+    hasFocusedRef.current = false;
+  }, [mode]);
+
+  useEffect(() => {
+    if (inspectedBlock) {
+      if (controls) {
+        controls.target.set(inspectedBlock.x, 0, inspectedBlock.z);
+        controls.update();
+      }
+    } else if (players && players.length > 0 && !hasFocusedRef.current) {
+      const p = players[0];
+      if (controls) {
+        controls.target.set(p.x, 0, p.z);
+      }
+      if (mode === "2d") {
+        camera.position.set(p.x, 100, p.z);
+      } else {
+        camera.position.set(p.x + 30, 30, p.z + 30);
+      }
+      if (controls) {
+        controls.update();
+      }
+      hasFocusedRef.current = true;
     }
-  }, [inspectedBlock]);
+  }, [inspectedBlock, players, mode, camera, controls]);
+
+  return null;
+};
+
+export default function MapView({ chunks, dictionary, inspectedBlock, mode, minY, maxY, players, atlasVersion }) {
+  const controlsRef = useRef();
+  const apiBase = window.location.port === '5173' ? 'http://localhost:8080' : '';
+  const [atlas, setAtlas] = useState(null);
+
+  useEffect(() => {
+    sharedWorker.postMessage({ type: 'init', data: { dictionary } });
+  }, [dictionary]);
+
+  useEffect(() => {
+    const loader = new THREE.TextureLoader();
+    loader.setCrossOrigin('anonymous');
+    loader.load(apiBase + `/api/map/atlas.png?v=${atlasVersion}`, (tex) => {
+      console.log("[MapView] Atlas loaded:", tex.image.width, "x", tex.image.height, "version:", atlasVersion);
+      tex.magFilter = THREE.NearestFilter;
+      tex.minFilter = THREE.NearestFilter;
+      tex.flipY = false; 
+      tex.needsUpdate = true;
+      setAtlas(tex);
+    });
+  }, [apiBase, atlasVersion]);
+
+  const avgY = useMemo(() => (inspectedBlock ? inspectedBlock.y : 64), [inspectedBlock]);
+
+  if (!dictionary || !dictionary.blocks) {
+    return <div style={{width: "100%", height: "100%", display: "flex", alignItems: "center", justifyContent: "center", color: "#ccc", background: "#111"}}>Loading dictionary...</div>;
+  }
 
   return (
     <div className="map-canvas-container" style={{ width: "100%", height: "100%", background: "#0a0a0a", position: "relative" }}>
-      <Canvas key={mode}>
+      <Canvas gl={{ antialias: false, powerPreference: "high-performance", alpha: false }} dpr={[1, 2]}>
         <color attach="background" args={["#0a0a0a"]} />
-
         {mode === "2d" ? (
-          <OrthographicCamera makeDefault position={[0, 150, 0]} zoom={25} up={[0, 0, -1]} far={1000} near={-1000} />
+          <OrthographicCamera makeDefault position={[0, 100, 0]} zoom={20} up={[0, 0, -1]} far={1000} near={0.1} />
         ) : (
-          <PerspectiveCamera makeDefault position={[20, 20, 20]} fov={45} />
+          <PerspectiveCamera makeDefault position={[30, 30, 30]} fov={45} far={2000} near={0.1} />
         )}
+        <ambientLight intensity={1.5} />
+        <pointLight position={[100, 100, 100]} intensity={2.0} />
+        {mode !== "2d" && <Stars radius={300} depth={60} count={10000} factor={7} saturation={0} fade speed={1} />}
 
-        <ambientLight intensity={2.0} />
-        <pointLight position={[10, 150, 10]} intensity={3.5} />
+        <CameraController players={players} inspectedBlock={inspectedBlock} mode={mode} />
 
-        {mode !== "2d" && <Stars radius={100} depth={50} count={5000} factor={4} saturation={0} fade speed={1} />}
+        <group>
+          {atlas && Object.entries(chunks).map(([key, chunk]) => (
+            <Chunk key={key} data={chunk} dictionary={dictionary} mode={mode} minY={minY} maxY={maxY} avgY={avgY} atlas={atlas} />
+          ))}
+        </group>
 
-        {Object.values(chunks).map(chunk => (
-          <Chunk 
-            key={`${chunk.x}_${chunk.z}_${mode}`} 
-            data={chunk} 
-            dictionary={dictionary} 
-            mode={mode} 
-            minY={minY} 
-            maxY={maxY} 
-            avgY={avgY} 
-          />
+        {players && players.map(p => (
+          <mesh key={p.uuid} position={[p.x, p.y - avgY, p.z]}>
+            <cylinderGeometry args={[0.4, 0.4, 1.8, 8]} />
+            <meshStandardMaterial color="#ff3b30" emissive="#ff3b30" emissiveIntensity={0.5} />
+          </mesh>
         ))}
-        
+
         {inspectedBlock && (
           <group position={[inspectedBlock.x, 0, inspectedBlock.z]}>
-            {/* Основной блок */}
-            <mesh>
-              <boxGeometry args={[1.02, 1.02, 1.02]} />
-              <meshStandardMaterial color={BLOCK_COLORS[inspectedBlock.id] || (inspectedBlock.id.includes(':') ? BLOCK_COLORS[inspectedBlock.id] : BLOCK_COLORS['minecraft:'+inspectedBlock.id]) || "#2196f3"} emissive={"#2196f3"} emissiveIntensity={0.3} />
-            </mesh>
-            {/* Обводка, видимая сквозь стены (X-Ray) */}
-            <mesh>
-              <boxGeometry args={[1.05, 1.05, 1.05]} />
-              <meshBasicMaterial color="#ffffff" wireframe={true} transparent={true} opacity={0.8} depthTest={false} />
-            </mesh>
-            {/* Дополнительный слой для "яркости" обводки */}
-            <mesh>
-              <boxGeometry args={[1.06, 1.06, 1.06]} />
-              <meshBasicMaterial color="#2196f3" wireframe={true} transparent={true} opacity={0.4} depthTest={false} />
-            </mesh>
+            <mesh position={[0, 0, 0]}><boxGeometry args={[1.02, 1.02, 1.02]} /><meshStandardMaterial color="#2196f3" emissive="#2196f3" emissiveIntensity={0.5} transparent opacity={0.4} /></mesh>     
+            <mesh position={[0, 0, 0]}><boxGeometry args={[1.05, 1.05, 1.05]} /><meshBasicMaterial color="#fff" wireframe transparent opacity={0.8} depthTest={false} /></mesh>
           </group>
         )}
-
-        <OrbitControls
-          ref={controlsRef}
-          makeDefault
-          enableRotate={mode !== "2d"}
-          screenSpacePanning={true}
-          target={[0, 0, 0]}
-        />
-        <gridHelper args={[200, 20, "#333", "#222"]} position={[0, -0.5, 0]} />
+        <OrbitControls ref={controlsRef} makeDefault enableRotate={mode !== "2d"} screenSpacePanning target={[0, 0, 0]} />
+        <gridHelper args={[1000, 100, "#222", "#111"]} position={[0, -1, 0]} />
       </Canvas>
-
-      <div style={{ position: "absolute", bottom: "20px", left: "20px", color: "#666", fontSize: "0.8rem", pointerEvents: "none", background: "rgba(0,0,0,0.5)", padding: "5px", borderRadius: "5px" }}>
-        {mode.toUpperCase()} VIEW | Y: {minY} to {maxY} 
-        {inspectedBlock && ` | Inspecting: ${inspectedBlock.id}`}
-        {Object.keys(chunks).length > 0 && ` | Chunks loaded: ${Object.keys(chunks).length}`}
+      <div style={{ position: "absolute", bottom: "20px", left: "20px", color: "#888", fontSize: "0.8rem", pointerEvents: "none", background: "rgba(0,0,0,0.7)", padding: "8px 12px", borderRadius: "8px", border: "1px solid #333", fontFamily: "monospace" }}>
+        {mode.toUpperCase()} | CHUNKS: {Object.keys(chunks).length} | Y: {minY} to {maxY} | ATLAS: {atlas ? 'READY' : 'LOADING'}
       </div>
     </div>
   )

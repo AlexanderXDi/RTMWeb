@@ -3,25 +3,39 @@ import "./App.css"
 import MapView from "./MapView"
 
 function App() {
-  console.log("!!! APP STARTING !!!");
-  const [players, setPlayers] = useState([])       
-  const [isOnline, setIsOnline] = useState(false) 
-  const [isWorldLoaded, setIsWorldLoaded] = useState(false)
+  const [players, setPlayers] = useState([])
+  const [isOnline, setIsOnline] = useState(false)
+  const [isWorldLoaded, setIsWorldLoaded] = useState(false)     
+  const [maxRenderDistance, setMaxRenderDistance] = useState(10)
   const [activeChunks, setActiveChunks] = useState({})
-  const [dictionary, setDictionary] = useState([])
-  const [viewMode, setViewMode] = useState("2d")  
+  const [dictionary, setDictionary] = useState(null)
+  const [viewMode, setViewMode] = useState("3d")
+
   const [minY, setMinY] = useState(parseInt(localStorage.getItem('rtm_min_y')) || -64)
   const [maxY, setMaxHeight] = useState(parseInt(localStorage.getItem('rtm_max_y')) || 320)
   const [apiKey, setApiKey] = useState(localStorage.getItem('rtm_api_key') || '')
-  
+
   const [panels, setPanels] = useState({ settings: true, inspector: false, players: true })
   const [inspectPos, setInspectPos] = useState({ x: 0, y: 64, z: 0 })
   const [inspectedBlock, setInspectedBlock] = useState(null)
   const [loading, setLoading] = useState(false)
 
+  const activeFetchCount = useRef(0)
+  const chunkQueue = useRef({})
   const chunkCache = useRef(new Map())
+  const activeChunksRef = useRef({}) 
+  const [atlasVersion, setAtlasVersion] = useState(0)
   const lastUpdate = useRef(0)
   const apiBase = window.location.port === '5173' ? 'http://localhost:8080' : '';
+
+  // Дебаунс для фильтров высоты
+  const [debouncedY, setDebouncedY] = useState({ min: minY, max: maxY });
+  useEffect(() => {
+    const t = setTimeout(() => {
+      setDebouncedY({ min: minY, max: maxY });
+    }, 150);
+    return () => clearTimeout(t);
+  }, [minY, maxY]);
 
   const togglePanel = (name) => setPanels(prev => ({ ...prev, [name]: !prev[name] }))
 
@@ -42,13 +56,11 @@ function App() {
     localStorage.setItem('rtm_max_y', v);
   }
 
-  const fetchAPI = async (url, timeout = 5000) => {
+  const fetchAPI = async (url, timeout = 15000) => {
     const headers = { 'Content-Type': 'application/json' };
     if (apiKey) headers['X-API-Key'] = apiKey;
-    
     const controller = new AbortController();
     const id = setTimeout(() => controller.abort(), timeout);
-    
     try {
         const res = await fetch(apiBase + url, { headers, signal: controller.signal });
         clearTimeout(id);
@@ -60,68 +72,153 @@ function App() {
     }
   }
 
-  const updateData = async () => {
-    try {
-      const statusData = await fetchAPI("/api/status", 2000)
-      setIsOnline(true)
-      const worldIsReady = statusData.world_loaded;
-      setIsWorldLoaded(worldIsReady)
-      
-      if (worldIsReady) {
-        if (dictionary.length === 0) {
-          console.log("[RTM] Fetching dictionary...");
-          const dict = await fetchAPI("/api/map/dictionary", 3000);
-          setDictionary(dict);
+  // Батчинг обновлений чанков (раз в 200мс)
+  useEffect(() => {
+    const timer = setInterval(() => {
+      const keys = Object.keys(chunkQueue.current);
+      if (keys.length > 0) {
+        // Активируем не более 2 чанков за раз для плавности
+        const toActivateCount = Math.min(2, keys.length);
+        const nextBatch = {};
+        for(let i=0; i<toActivateCount; i++) {
+          const k = keys[i];
+          nextBatch[k] = chunkQueue.current[k];
+          delete chunkQueue.current[k];
         }
 
-        const pData = await fetchAPI("/api/players", 2000)
+        setActiveChunks(prev => {
+           const next = { ...prev, ...nextBatch };
+           activeChunksRef.current = next;
+           return next;
+        });
+      }
+    }, 200);
+    return () => clearInterval(timer);
+  }, []);
+
+  const updateData = async () => {
+    try {
+      const statusData = await fetchAPI("/api/status", 10000)
+      setIsOnline(true)
+      setIsWorldLoaded(statusData.world_loaded)
+      if (statusData.max_render_distance) setMaxRenderDistance(statusData.max_render_distance);
+      
+      if (statusData.atlas_v !== undefined && statusData.atlas_v !== atlasVersion) {
+          setAtlasVersion(statusData.atlas_v);
+          const dict = await fetchAPI("/api/map/dictionary", 15000);
+          if (dict && dict.blocks) setDictionary(dict);
+      }
+
+      if (statusData.world_loaded) {
+        if (!dictionary || !dictionary.blocks) {
+          const dict = await fetchAPI("/api/map/dictionary", 15000);
+          if (dict && dict.blocks) setDictionary(dict);
+        }
+
+        const pData = await fetchAPI("/api/players", 5000)
         setPlayers(pData)
 
         const now = Date.now();
-        if (now - lastUpdate.current > 3000) {
+        if (now - lastUpdate.current > 2000) {
             lastUpdate.current = now;
-            
-            // Calculate required chunks around players (radius 1 = 3x3 area)
-            const required = [];
+            const requiredKeys = new Set();
+            const requiredArr = [];
+
             pData.forEach(p => {
               const cx = Math.floor(p.x / 16);
               const cz = Math.floor(p.z / 16);
-              for(let dx = -1; dx <= 1; dx++) {
-                for(let dz = -1; dz <= 1; dz++) {
-                  required.push({ x: cx + dx, z: cz + dz, dim: p.dimension });
+              const radius = Math.min(p.view_distance || 2, maxRenderDistance);
+              for(let dx = -radius; dx <= radius; dx++) {
+                for(let dz = -radius; dz <= radius; dz++) {
+                  const key = `${p.dimension}_${cx + dx}_${cz + dz}_${viewMode}`;
+                  requiredKeys.add(key);
+                  requiredArr.push({ x: cx + dx, z: cz + dz, dim: p.dimension, key });
                 }
               }
             });
 
-            required.forEach(req => {
-              const cacheKey = `${req.dim}_${req.x}_${req.z}_${viewMode}`;
-              if (!chunkCache.current.has(cacheKey)) {
-                loadChunk(req.dim, req.x, req.z);
-              } else if (!activeChunks[cacheKey]) {
-                setActiveChunks(prev => ({ ...prev, [cacheKey]: chunkCache.current.get(cacheKey) }));
+            if (pData.length > 0) {
+              requiredArr.sort((a, b) => {
+                let minDistA = Infinity;
+                let minDistB = Infinity;
+                pData.forEach(p => {
+                  const cx = Math.floor(p.x / 16);
+                  const cz = Math.floor(p.z / 16);
+                  const distA = Math.pow(a.x - cx, 2) + Math.pow(a.z - cz, 2);
+                  const distB = Math.pow(b.x - cx, 2) + Math.pow(b.z - cz, 2);
+                  if (distA < minDistA) minDistA = distA;
+                  if (distB < minDistB) minDistB = distB;
+                });
+                return minDistA - minDistB;
+              });
+            }
+
+            // Выгрузка старых чанков
+            if (pData.length > 0) {
+              setActiveChunks(prev => {
+                  const next = { ...prev };
+                  let changed = false;
+                  Object.keys(prev).forEach(key => {
+                      if (!requiredKeys.has(key) && !chunkQueue.current[key]) {
+                          delete next[key];
+                          changed = true;
+                      }
+                  });
+                  if (changed) activeChunksRef.current = next;
+                  return changed ? next : prev;
+              });
+            }
+
+            // Загрузка новых
+            requiredArr.forEach(req => {
+              const cached = chunkCache.current.get(req.key);
+              if (!cached) {
+                // Ограничиваем параллельные запросы до 5
+                if (activeFetchCount.current < 5) loadChunk(req.dim, req.x, req.z);
+              } else if (!cached.loading && !cached.error && !activeChunksRef.current[req.key] && !chunkQueue.current[req.key]) {
+                chunkQueue.current[req.key] = cached;
               }
             });
+
+            // LRU Cleanup
+            if (chunkCache.current.size > 300) {
+              for (const [key] of chunkCache.current) {
+                if (!requiredKeys.has(key)) chunkCache.current.delete(key);
+                if (chunkCache.current.size <= 200) break;
+              }
+            }
         }
       }
     } catch (e) {
-      console.error("[RTM] Update error:", e.message);
       setIsOnline(false);
       setIsWorldLoaded(false);
     }
   }
 
   const loadChunk = async (dim, x, z) => {
-    setLoading(true)
-    const cacheKey = `${dim}_${x}_${z}_${viewMode}`;
+    const key = `${dim}_${x}_${z}_${viewMode}`;
+    if (chunkCache.current.has(key)) return;
+    console.log(`[App] Requesting chunk: ${key}`);
+    chunkCache.current.set(key, { loading: true });
+    activeFetchCount.current++;
+    setLoading(true);
+
     try {
-      const url = `/api/map/chunk?dim=${encodeURIComponent(dim)}&x=${x}&z=${z}&mode=${viewMode}`;
-      const data = await fetchAPI(url, 15000);
-      chunkCache.current.set(cacheKey, data);
-      setActiveChunks(prev => ({ ...prev, [cacheKey]: data }));
+      const data = await fetchAPI(`/api/map/chunk?dim=${encodeURIComponent(dim)}&x=${x}&z=${z}&mode=${viewMode}`, 45000);
+      if (data && data.blocks) {
+        console.log(`[App] Received chunk data: ${key}, blocks: ${data.blocks.length / 5}`);
+        chunkCache.current.set(key, data);
+        chunkQueue.current[key] = data;
+      } else {
+        console.warn(`[App] Invalid chunk data received for ${key}:`, data);
+        chunkCache.current.set(key, { error: true });
+      }
     } catch (e) {
-      console.error("Chunk error:", x, z, e);
+      console.error(`[App] Failed to load chunk ${key}:`, e);
+      chunkCache.current.delete(key);
     } finally {
-      setLoading(false);
+      activeFetchCount.current--;
+      if (activeFetchCount.current === 0) setLoading(false);
     }
   }
 
@@ -129,8 +226,7 @@ function App() {
     setLoading(true)
     try {
       const dim = players.length > 0 ? players[0].dimension : "minecraft:overworld";
-      const url = `/api/map/block?dim=${encodeURIComponent(dim)}&x=${inspectPos.x}&y=${inspectPos.y}&z=${inspectPos.z}`;
-      const data = await fetchAPI(url, 5000);
+      const data = await fetchAPI(`/api/map/block?dim=${encodeURIComponent(dim)}&x=${inspectPos.x}&y=${inspectPos.y}&z=${inspectPos.z}`, 5000);
       setInspectedBlock(data);
     } catch (e) {
       alert("Error: " + e.message);
@@ -141,9 +237,9 @@ function App() {
 
   useEffect(() => {
     updateData();
-    const i = setInterval(updateData, 2000)
-    return () => clearInterval(i)
-  }, [apiKey, viewMode, dictionary.length])
+    const i = setInterval(updateData, 3000); // Опрашиваем чуть реже (3сек)
+    return () => clearInterval(i);
+  }, [apiKey, viewMode]);
 
   return (
     <>
@@ -172,15 +268,17 @@ function App() {
                 <div className="menu-section">
                   <label style={{ fontWeight: "normal" }}>Mode</label>
                   <div className="nav-list">
-                    <button onClick={() => { 
-                      chunkCache.current.clear(); 
+                    <button onClick={() => {
+                      chunkCache.current.clear();
                       setActiveChunks({});
-                      setViewMode("2d"); 
+                      activeChunksRef.current = {};
+                      setViewMode("2d");
                     }} className={viewMode === "2d" ? "nav-btn active" : "nav-btn"}>2D Flat</button>
-                    <button onClick={() => { 
-                      chunkCache.current.clear(); 
+                    <button onClick={() => {
+                      chunkCache.current.clear();
                       setActiveChunks({});
-                      setViewMode("3d"); 
+                      activeChunksRef.current = {};
+                      setViewMode("3d");
                     }} className={viewMode === "3d" ? "nav-btn active" : "nav-btn"}>3D Isometric</button>
                   </div>
                 </div>
@@ -200,6 +298,7 @@ function App() {
                 <button className="nav-btn" style={{textAlign: "center", background: "#222"}} onClick={() => {
                    chunkCache.current.clear();
                    setActiveChunks({});
+                   activeChunksRef.current = {};
                    updateData();
                 }}>🔄 Force Reload</button>
               </div>
@@ -255,7 +354,7 @@ function App() {
       </div>
 
       <div className="map-viewport">
-        <MapView chunks={activeChunks} dictionary={dictionary} inspectedBlock={inspectedBlock} mode={viewMode} minY={minY} maxY={maxY} />
+        <MapView chunks={activeChunks} dictionary={dictionary} inspectedBlock={inspectedBlock} mode={viewMode} minY={debouncedY.min} maxY={debouncedY.max} players={players} atlasVersion={atlasVersion} />
       </div>
     </>
   )
