@@ -139,7 +139,7 @@ const Chunk = React.memo(({ data, dictionary, mode, minY, maxY, avgY, atlas }) =
       ref.current.instanceMatrix.needsUpdate = true;
       ref.current.count = d.count;
     });
-  }, [processedData, materials, avgY]);
+  }, [processedData, materials, avgY, geometries]);
 
   if (!processedData || !materials) return null;
 

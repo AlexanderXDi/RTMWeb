@@ -44,12 +44,10 @@
 
   console.log = (...args) => {
     originalLog.apply(console, args);
-    sendLogToServer('info', args);
   };
 
   console.info = (...args) => {
     originalInfo.apply(console, args);
-    sendLogToServer('info', args);
   };
 
   console.warn = (...args) => {
