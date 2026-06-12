@@ -6,6 +6,8 @@
   const originalError = console.error;
   const originalInfo = console.info;
 
+  const logQueue = [];
+
   const sendLogToServer = (level, args) => {
     try {
       const message = args.map(arg => {
@@ -24,23 +26,39 @@
         return;
       }
 
-      fetch(apiBase + '/api/logs', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          timestamp: new Date().toISOString(),
-          level: level,
-          message: message
-        })
-      }).catch(err => {
-        originalError.apply(console, ["[Logger Error]", err]);
+      logQueue.push({
+        timestamp: new Date().toISOString(),
+        level: level,
+        message: message
       });
     } catch (e) {
       originalError.apply(console, ["[Logger Error]", e]);
     }
   };
+
+  const flushLogs = () => {
+    if (logQueue.length === 0) return;
+    const batch = [...logQueue];
+    logQueue.length = 0;
+
+    const combinedMessage = batch.map(item => `[${item.timestamp}] [${item.level.toUpperCase()}] ${item.message}`).join('\n');
+
+    fetch(apiBase + '/api/logs', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        timestamp: new Date().toISOString(),
+        level: 'BATCH',
+        message: combinedMessage
+      })
+    }).catch(err => {
+      originalError.apply(console, ["[Logger Error]", err]);
+    });
+  };
+
+  setInterval(flushLogs, 5000);
 
   console.log = (...args) => {
     originalLog.apply(console, args);

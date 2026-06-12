@@ -9,7 +9,18 @@ function App() {
   const [maxRenderDistance, setMaxRenderDistance] = useState(10)
   const [activeChunks, setActiveChunks] = useState({})
   const [dictionary, setDictionary] = useState(null)
-  const [viewMode, setViewMode] = useState("3d")
+  const [viewMode, setViewMode] = useState("2d")
+  const [optimizationMode, setOptimizationMode] = useState(localStorage.getItem('rtm_optimization_mode') || 'surface_20')
+
+  const updateOptimizationMode = (val) => {
+    setOptimizationMode(val);
+    localStorage.setItem('rtm_optimization_mode', val);
+  }
+
+  const getBackendMode = () => {
+    if (viewMode === '2d') return '2d';
+    return optimizationMode === 'full' ? '3d_full' : '3d_surface_20';
+  }
 
   const [minY, setMinY] = useState(parseInt(localStorage.getItem('rtm_min_y')) || -64)
   const [maxY, setMaxHeight] = useState(parseInt(localStorage.getItem('rtm_max_y')) || 320)
@@ -24,9 +35,10 @@ function App() {
   const chunkQueue = useRef({})
   const chunkCache = useRef(new Map())
   const activeChunksRef = useRef({}) 
+  const downloadQueue = useRef([])
   const [atlasVersion, setAtlasVersion] = useState(0)
   const lastUpdate = useRef(0)
-  const apiBase = window.location.port === '5173' ? 'http://localhost:8080' : '';
+  const apiBase = window.location.port !== '8080' ? 'http://localhost:8080' : '';
 
   // Дебаунс для фильтров высоты
   const [debouncedY, setDebouncedY] = useState({ min: minY, max: maxY });
@@ -72,13 +84,13 @@ function App() {
     }
   }
 
-  // Батчинг обновлений чанков (раз в 200мс)
+  // Батчинг обновлений чанков (раз в 30мс)
   useEffect(() => {
     const timer = setInterval(() => {
       const keys = Object.keys(chunkQueue.current);
       if (keys.length > 0) {
-        // Активируем не более 2 чанков за раз для плавности
-        const toActivateCount = Math.min(2, keys.length);
+        // Активируем не более 20 чанков за раз для плавности
+        const toActivateCount = Math.min(20, keys.length);
         const nextBatch = {};
         for(let i=0; i<toActivateCount; i++) {
           const k = keys[i];
@@ -90,11 +102,41 @@ function App() {
            const next = { ...prev, ...nextBatch };
            activeChunksRef.current = next;
            return next;
-        });
+         });
       }
-    }, 200);
+    }, 30);
     return () => clearInterval(timer);
   }, []);
+
+  const processDownloadQueue = () => {
+    if (downloadQueue.current.length === 0 || activeFetchCount.current >= 4) return;
+    
+    // Сначала отфильтруем из очереди те чанки, которые уже есть в кэше (загружены или загружаются)
+    downloadQueue.current = downloadQueue.current.filter(req => !chunkCache.current.has(req.key));
+    if (downloadQueue.current.length === 0) return;
+
+    while (activeFetchCount.current < 4 && downloadQueue.current.length > 0) {
+      const first = downloadQueue.current[0];
+      const targetDim = first.dim;
+      
+      const batchToLoad = [];
+      const remaining = [];
+      
+      for (const req of downloadQueue.current) {
+        if (req.dim === targetDim && batchToLoad.length < 32) {
+          batchToLoad.push(req);
+        } else {
+          remaining.push(req);
+        }
+      }
+      
+      downloadQueue.current = remaining;
+      
+      if (batchToLoad.length > 0) {
+        loadChunksBatch(batchToLoad);
+      }
+    }
+  };
 
   const updateData = async () => {
     try {
@@ -103,16 +145,25 @@ function App() {
       setIsWorldLoaded(statusData.world_loaded)
       if (statusData.max_render_distance) setMaxRenderDistance(statusData.max_render_distance);
       
+      let currentDict = dictionary;
+
       if (statusData.atlas_v !== undefined && statusData.atlas_v !== atlasVersion) {
           setAtlasVersion(statusData.atlas_v);
           const dict = await fetchAPI("/api/map/dictionary", 15000);
-          if (dict && dict.blocks) setDictionary(dict);
+          if (dict && dict.blocks) {
+              setDictionary(dict);
+              currentDict = dict;
+          }
       }
 
       if (statusData.world_loaded) {
-        if (!dictionary || !dictionary.blocks) {
+        const isDictEmpty = !currentDict || !currentDict.blocks || Object.keys(currentDict.blocks).length <= 2;
+        if (isDictEmpty) {
           const dict = await fetchAPI("/api/map/dictionary", 15000);
-          if (dict && dict.blocks) setDictionary(dict);
+          if (dict && dict.blocks) {
+              setDictionary(dict);
+              currentDict = dict;
+          }
         }
 
         const pData = await fetchAPI("/api/players", 5000)
@@ -130,7 +181,7 @@ function App() {
               const radius = Math.min(p.view_distance || 2, maxRenderDistance);
               for(let dx = -radius; dx <= radius; dx++) {
                 for(let dz = -radius; dz <= radius; dz++) {
-                  const key = `${p.dimension}_${cx + dx}_${cz + dz}_${viewMode}`;
+                  const key = `${p.dimension}_${cx + dx}_${cz + dz}_${getBackendMode()}`;
                   requiredKeys.add(key);
                   requiredArr.push({ x: cx + dx, z: cz + dz, dim: p.dimension, key });
                 }
@@ -153,38 +204,74 @@ function App() {
               });
             }
 
-            // Выгрузка старых чанков
-            if (pData.length > 0) {
-              setActiveChunks(prev => {
-                  const next = { ...prev };
-                  let changed = false;
-                  Object.keys(prev).forEach(key => {
-                      if (!requiredKeys.has(key) && !chunkQueue.current[key]) {
-                          delete next[key];
-                          changed = true;
-                      }
+            // LRU вытеснение чанков на сцене (если превышает лимит)
+            const limit = viewMode === "2d" ? 10000 : 1500;
+            const targetLimit = viewMode === "2d" ? 7000 : 1000;
+            setActiveChunks(prev => {
+              const keys = Object.keys(prev);
+              if (keys.length > limit && pData.length > 0) {
+                const sorted = keys.map(k => {
+                  const parts = k.split('_');
+                  const dim = parts[0];
+                  const cx = parseInt(parts[1]);
+                  const cz = parseInt(parts[2]);
+                  
+                  let minDist = Infinity;
+                  pData.forEach(p => {
+                    if (p.dimension === dim) {
+                      const px = Math.floor(p.x / 16);
+                      const pz = Math.floor(p.z / 16);
+                      const dist = Math.pow(cx - px, 2) + Math.pow(cz - pz, 2);
+                      if (dist < minDist) minDist = dist;
+                    }
                   });
-                  if (changed) activeChunksRef.current = next;
-                  return changed ? next : prev;
-              });
-            }
+                  return { key: k, dist: minDist };
+                });
+                
+                sorted.sort((a, b) => b.dist - a.dist);
+                
+                const next = { ...prev };
+                let changed = false;
+                const toRemoveCount = keys.length - targetLimit;
+                for (let i = 0; i < toRemoveCount; i++) {
+                  const k = sorted[i].key;
+                  if (!requiredKeys.has(k)) {
+                    delete next[k];
+                    changed = true;
+                  }
+                }
+                if (changed) {
+                  activeChunksRef.current = next;
+                  return next;
+                }
+              }
+              return prev;
+            });
 
-            // Загрузка новых
+            // Очищаем из очереди загрузки чанки, которые вышли за пределы текущей области видимости
+            downloadQueue.current = downloadQueue.current.filter(req => requiredKeys.has(req.key));
+
+            // Загрузка новых через очередь
             requiredArr.forEach(req => {
               const cached = chunkCache.current.get(req.key);
               if (!cached) {
-                // Ограничиваем параллельные запросы до 5
-                if (activeFetchCount.current < 5) loadChunk(req.dim, req.x, req.z);
+                if (!downloadQueue.current.some(q => q.key === req.key)) {
+                  downloadQueue.current.push(req);
+                }
               } else if (!cached.loading && !cached.error && !activeChunksRef.current[req.key] && !chunkQueue.current[req.key]) {
                 chunkQueue.current[req.key] = cached;
               }
             });
 
+            processDownloadQueue();
+
             // LRU Cleanup
-            if (chunkCache.current.size > 300) {
+            const cacheLimit = viewMode === "2d" ? 10000 : 1000;
+            const cacheTarget = viewMode === "2d" ? 7000 : 700;
+            if (chunkCache.current.size > cacheLimit) {
               for (const [key] of chunkCache.current) {
                 if (!requiredKeys.has(key)) chunkCache.current.delete(key);
-                if (chunkCache.current.size <= 200) break;
+                if (chunkCache.current.size <= cacheTarget) break;
               }
             }
         }
@@ -195,8 +282,131 @@ function App() {
     }
   }
 
+  const loadChunksBatch = async (chunksToLoad) => {
+    if (chunksToLoad.length === 0) return;
+    const dim = chunksToLoad[0].dim;
+    console.log(`[App] Requesting binary batch of ${chunksToLoad.length} chunks`);
+    chunksToLoad.forEach(req => {
+      chunkCache.current.set(req.key, { loading: true });
+    });
+    activeFetchCount.current++;
+    setLoading(true);
+
+    const payload = {
+      dim: dim,
+      mode: getBackendMode(),
+      chunks: chunksToLoad.map(c => ({ x: c.x, z: c.z }))
+    };
+
+    try {
+      const headers = { 'Content-Type': 'application/json' };
+      if (apiKey) headers['X-API-Key'] = apiKey;
+      
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 45000);
+      
+      const res = await fetch(apiBase + "/api/map/chunks", {
+        method: "POST",
+        headers,
+        body: JSON.stringify(payload),
+        signal: controller.signal
+      });
+      clearTimeout(timeoutId);
+      
+      if (!res.ok) throw new Error("Status: " + res.status);
+      const arrayBuffer = await res.arrayBuffer();
+      const view = new DataView(arrayBuffer);
+      
+      let offset = 0;
+      const chunksCount = view.getInt32(offset, true);
+      offset += 4;
+
+      const receivedChunks = new Map();
+      const is2d = viewMode === "2d";
+
+      if (is2d) {
+        for (let i = 0; i < chunksCount; i++) {
+          const cx = view.getInt32(offset, true);
+          offset += 4;
+          const cz = view.getInt32(offset, true);
+          offset += 4;
+          const pngLength = view.getInt32(offset, true);
+          offset += 4;
+
+          const pngBytes = new Uint8Array(arrayBuffer, offset, pngLength);
+          offset += pngLength;
+
+          const blob = new Blob([pngBytes], { type: 'image/png' });
+          const tileUrl = URL.createObjectURL(blob);
+
+          receivedChunks.set(`${cx}_${cz}`, { x: cx, z: cz, tileUrl });
+        }
+      } else {
+        for (let i = 0; i < chunksCount; i++) {
+          const cx = view.getInt32(offset, true);
+          offset += 4;
+          const cz = view.getInt32(offset, true);
+          offset += 4;
+          const blocksCount = view.getInt32(offset, true);
+          offset += 4;
+
+          const blocksArray = new Int32Array(blocksCount * 5);
+          let ptr = 0;
+
+          for (let j = 0; j < blocksCount; j++) {
+            const bx = view.getUint8(offset);
+            offset += 1;
+            const by = view.getInt16(offset, true);
+            offset += 2;
+            const bz = view.getUint8(offset);
+            offset += 1;
+            const bid = view.getUint16(offset, true);
+            offset += 2;
+            const bfaces = view.getUint16(offset, true);
+            offset += 2;
+
+            blocksArray[ptr++] = bx;
+            blocksArray[ptr++] = by;
+            blocksArray[ptr++] = bz;
+            blocksArray[ptr++] = bid;
+            blocksArray[ptr++] = bfaces;
+          }
+
+          receivedChunks.set(`${cx}_${cz}`, { x: cx, z: cz, blocks: blocksArray });
+        }
+      }
+
+      chunksToLoad.forEach(req => {
+        const match = receivedChunks.get(`${req.x}_${req.z}`);
+        if (match) {
+          if (is2d) {
+            console.log(`[App] Received 2D tile for ${req.key}`);
+            chunkCache.current.set(req.key, match);
+            chunkQueue.current[req.key] = match;
+          } else {
+            console.log(`[App] Received binary chunk data for ${req.key}, blocks: ${match.blocks.length / 5}`);
+            chunkCache.current.set(req.key, match);
+            chunkQueue.current[req.key] = match;
+          }
+        } else {
+          console.warn(`[App] Missing chunk in binary response for ${req.key}`);
+          chunkCache.current.delete(req.key);
+        }
+      });
+    } catch (e) {
+      console.error(`[App] Failed to load chunks batch:`, e);
+      chunksToLoad.forEach(req => {
+        chunkCache.current.delete(req.key);
+      });
+    } finally {
+      activeFetchCount.current--;
+      if (activeFetchCount.current === 0) setLoading(false);
+      processDownloadQueue();
+    }
+  }
+
   const loadChunk = async (dim, x, z) => {
-    const key = `${dim}_${x}_${z}_${viewMode}`;
+    const key = `${dim}_${x}_${z}_${getBackendMode()}`;
     if (chunkCache.current.has(key)) return;
     console.log(`[App] Requesting chunk: ${key}`);
     chunkCache.current.set(key, { loading: true });
@@ -204,14 +414,14 @@ function App() {
     setLoading(true);
 
     try {
-      const data = await fetchAPI(`/api/map/chunk?dim=${encodeURIComponent(dim)}&x=${x}&z=${z}&mode=${viewMode}`, 45000);
+      const data = await fetchAPI(`/api/map/chunk?dim=${encodeURIComponent(dim)}&x=${x}&z=${z}&mode=${getBackendMode()}`, 45000);
       if (data && data.blocks) {
         console.log(`[App] Received chunk data: ${key}, blocks: ${data.blocks.length / 5}`);
         chunkCache.current.set(key, data);
         chunkQueue.current[key] = data;
       } else {
         console.warn(`[App] Invalid chunk data received for ${key}:`, data);
-        chunkCache.current.set(key, { error: true });
+        chunkCache.current.delete(key);
       }
     } catch (e) {
       console.error(`[App] Failed to load chunk ${key}:`, e);
@@ -219,6 +429,7 @@ function App() {
     } finally {
       activeFetchCount.current--;
       if (activeFetchCount.current === 0) setLoading(false);
+      processDownloadQueue();
     }
   }
 
@@ -235,11 +446,45 @@ function App() {
     }
   }
 
+  const updateDataRef = useRef(updateData);
   useEffect(() => {
-    updateData();
-    const i = setInterval(updateData, 3000); // Опрашиваем чуть реже (3сек)
+    updateDataRef.current = updateData;
+  }, [updateData]);
+
+  // Сброс сцены и очередей при смене viewMode (2D/3D) или optimizationMode
+  useEffect(() => {
+    console.log(`[App] viewMode or optimizationMode changed. Resetting queues and active chunks.`);
+    downloadQueue.current = [];
+    chunkQueue.current = {};
+    chunkCache.current.clear();
+    setActiveChunks({});
+    activeChunksRef.current = {};
+  }, [viewMode, optimizationMode]);
+
+  // Сброс сцены и очередей при переходе игрока в другое измерение
+  const lastDimRef = useRef(null);
+  useEffect(() => {
+    if (players.length > 0) {
+      const currentDim = players[0].dimension;
+      if (lastDimRef.current && lastDimRef.current !== currentDim) {
+        console.log(`[App] Dimension changed from ${lastDimRef.current} to ${currentDim}. Resetting active chunks.`);
+        downloadQueue.current = [];
+        chunkQueue.current = {};
+        chunkCache.current.clear();
+        setActiveChunks({});
+        activeChunksRef.current = {};
+      }
+      lastDimRef.current = currentDim;
+    }
+  }, [players]);
+
+  useEffect(() => {
+    updateDataRef.current();
+    const i = setInterval(() => {
+      updateDataRef.current();
+    }, 3000);
     return () => clearInterval(i);
-  }, [apiKey, viewMode]);
+  }, [apiKey, viewMode, optimizationMode]);
 
   return (
     <>
@@ -282,6 +527,15 @@ function App() {
                     }} className={viewMode === "3d" ? "nav-btn active" : "nav-btn"}>3D Isometric</button>
                   </div>
                 </div>
+                {viewMode === "3d" && (
+                  <div className="menu-section">
+                    <label style={{ fontWeight: "normal" }}>3D Detail</label>
+                    <div className="nav-list">
+                      <button onClick={() => updateOptimizationMode("surface_20")} className={optimizationMode === "surface_20" ? "nav-btn active" : "nav-btn"}>Surface + 20 Blocks (Fast)</button>
+                      <button onClick={() => updateOptimizationMode("full")} className={optimizationMode === "full" ? "nav-btn active" : "nav-btn"}>Full Caves (Slow)</button>
+                    </div>
+                  </div>
+                )}
                 <div className="menu-section">
                   <label style={{ fontWeight: "normal" }}>Height Filter (Y)</label>
                   <div className="range-controls">

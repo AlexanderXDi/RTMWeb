@@ -70,17 +70,42 @@ self.onmessage = function(e) {
       if (isTrans) transCount++;
       else opaqueCount++;
 
+      const shape = (faces >> 6) & 3; // 0 = FULL, 1 = BOTTOM_SLAB, 2 = TOP_SLAB
+      const cleanFaces = faces & 63;
+
       if (mode === "2d") {
-        target.positions.push(x, y, z, -Math.PI/2, 0, 0);
+        let blockY = y;
+        if (shape === 1) blockY = y - 0.25;
+        else if (shape === 2) blockY = y + 0.25;
+        target.positions.push(x, blockY, z, -Math.PI/2, 0, 0, 1, 1, 1);
         target.texIndices.push(texIdx);
         target.count++;
       } else {
-        if (faces & 1) { target.positions.push(x, y + 0.5, z, -Math.PI/2, 0, 0); target.texIndices.push(texIdx); target.count++; }
-        if (faces & 2) { target.positions.push(x, y - 0.5, z, Math.PI/2, 0, 0); target.texIndices.push(texIdx); target.count++; }
-        if (faces & 4) { target.positions.push(x, y, z - 0.5, 0, Math.PI, 0); target.texIndices.push(texIdx); target.count++; }
-        if (faces & 8) { target.positions.push(x, y, z + 0.5, 0, 0, 0); target.texIndices.push(texIdx); target.count++; }
-        if (faces & 16) { target.positions.push(x + 0.5, y, z, 0, Math.PI/2, 0); target.texIndices.push(texIdx); target.count++; }
-        if (faces & 32) { target.positions.push(x - 0.5, y, z, 0, -Math.PI/2, 0); target.texIndices.push(texIdx); target.count++; }
+        if (shape === 0) {
+          // Full block
+          if (cleanFaces & 1) { target.positions.push(x, y + 0.5, z, -Math.PI/2, 0, 0, 1, 1, 1); target.texIndices.push(texIdx); target.count++; }
+          if (cleanFaces & 2) { target.positions.push(x, y - 0.5, z, Math.PI/2, 0, 0, 1, 1, 1); target.texIndices.push(texIdx); target.count++; }
+          if (cleanFaces & 4) { target.positions.push(x, y, z - 0.5, 0, Math.PI, 0, 1, 1, 1); target.texIndices.push(texIdx); target.count++; }
+          if (cleanFaces & 8) { target.positions.push(x, y, z + 0.5, 0, 0, 0, 1, 1, 1); target.texIndices.push(texIdx); target.count++; }
+          if (cleanFaces & 16) { target.positions.push(x + 0.5, y, z, 0, Math.PI/2, 0, 1, 1, 1); target.texIndices.push(texIdx); target.count++; }
+          if (cleanFaces & 32) { target.positions.push(x - 0.5, y, z, 0, -Math.PI/2, 0, 1, 1, 1); target.texIndices.push(texIdx); target.count++; }
+        } else if (shape === 1) {
+          // Bottom slab
+          if (cleanFaces & 1) { target.positions.push(x, y, z, -Math.PI/2, 0, 0, 1, 1, 1); target.texIndices.push(texIdx); target.count++; }
+          if (cleanFaces & 2) { target.positions.push(x, y - 0.5, z, Math.PI/2, 0, 0, 1, 1, 1); target.texIndices.push(texIdx); target.count++; }
+          if (cleanFaces & 4) { target.positions.push(x, y - 0.25, z - 0.5, 0, Math.PI, 0, 1, 0.5, 1); target.texIndices.push(texIdx); target.count++; }
+          if (cleanFaces & 8) { target.positions.push(x, y - 0.25, z + 0.5, 0, 0, 0, 1, 0.5, 1); target.texIndices.push(texIdx); target.count++; }
+          if (cleanFaces & 16) { target.positions.push(x + 0.5, y - 0.25, z, 0, Math.PI/2, 0, 1, 0.5, 1); target.texIndices.push(texIdx); target.count++; }
+          if (cleanFaces & 32) { target.positions.push(x - 0.5, y - 0.25, z, 0, -Math.PI/2, 0, 1, 0.5, 1); target.texIndices.push(texIdx); target.count++; }
+        } else if (shape === 2) {
+          // Top slab
+          if (cleanFaces & 1) { target.positions.push(x, y + 0.5, z, -Math.PI/2, 0, 0, 1, 1, 1); target.texIndices.push(texIdx); target.count++; }
+          if (cleanFaces & 2) { target.positions.push(x, y, z, Math.PI/2, 0, 0, 1, 1, 1); target.texIndices.push(texIdx); target.count++; }
+          if (cleanFaces & 4) { target.positions.push(x, y + 0.25, z - 0.5, 0, Math.PI, 0, 1, 0.5, 1); target.texIndices.push(texIdx); target.count++; }
+          if (cleanFaces & 8) { target.positions.push(x, y + 0.25, z + 0.5, 0, 0, 0, 1, 0.5, 1); target.texIndices.push(texIdx); target.count++; }
+          if (cleanFaces & 16) { target.positions.push(x + 0.5, y + 0.25, z, 0, Math.PI/2, 0, 1, 0.5, 1); target.texIndices.push(texIdx); target.count++; }
+          if (cleanFaces & 32) { target.positions.push(x - 0.5, y + 0.25, z, 0, -Math.PI/2, 0, 1, 0.5, 1); target.texIndices.push(texIdx); target.count++; }
+        }
       }
     }
 
